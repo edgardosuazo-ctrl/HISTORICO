@@ -113,17 +113,44 @@ function party(p){
 function parseXml(s,name){
   var d=new DOMParser().parseFromString(s,'application/xml'),r=d.documentElement;
   if(!r||d.getElementsByTagName('parsererror').length)return null;
+  if(!/^(Invoice|CreditNote|DebitNote)$/.test(r.localName))return null; /* descarta CDR y otros XML */
   var cur=txt(r,'DocumentCurrencyCode')||'PEN';
-  var lines=all(r,'InvoiceLine').concat(all(r,'CreditNoteLine')).map(function(l){
-    var q=kid(l,'InvoicedQuantity')||kid(l,'CreditedQuantity');
+  var lines=all(r,'InvoiceLine').concat(all(r,'CreditNoteLine'),all(r,'DebitNoteLine')).map(function(l){
+    var q=kid(l,'InvoicedQuantity')||kid(l,'CreditedQuantity')||kid(l,'DebitedQuantity');
     var pr=kid(l,'Price');
     return{desc:txt(l,'Description'),cant:num(q&&q.textContent),unid:q?q.getAttribute('unitCode')||'':'',precio:num(pr&&txt(pr,'PriceAmount')),total:num(txt(l,'LineExtensionAmount'))}
   });
-  var mt=kid(r,'LegalMonetaryTotal'),tx=kid(r,'TaxTotal');
+  var mt=kid(r,'LegalMonetaryTotal')||kid(r,'RequestedMonetaryTotal'),tx=kid(r,'TaxTotal');
   var sub=num(mt&&txt(mt,'LineExtensionAmount')),pay=num(mt&&txt(mt,'PayableAmount')),igv=num(tx&&txt(tx,'TaxAmount'));
   var pt=kid(r,'PaymentTerms');
-  return{num:txt(r,'ID')||name,fecha:txt(r,'IssueDate'),mon:cur,prov:party(kid(r,'AccountingSupplierParty')),cli:party(kid(r,'AccountingCustomerParty')),
-    items:lines,pago:(pt&&txt(pt,'PaymentMeansID'))||'No indicada',sub:sub,igv:igv,total:pay||sub+igv,file:name}
+  var res={num:txt(r,'ID')||name,fecha:txt(r,'IssueDate'),mon:cur,prov:party(kid(r,'AccountingSupplierParty')),cli:party(kid(r,'AccountingCustomerParty')),
+    items:lines,pago:(pt&&txt(pt,'PaymentMeansID'))||'No indicada',sub:sub,igv:igv,total:pay||sub+igv,file:name};
+  return r.localName==='CreditNote'?negar(res):res;
+}
+function negar(d){
+  d.sub=-Math.abs(d.sub);d.igv=-Math.abs(d.igv);d.total=-Math.abs(d.total);
+  d.items.forEach(function(i){i.total=-Math.abs(i.total)});
+  return d;
+}
+/* ---------- Un comprobante = un registro (XML > JSON > PDF) ---------- */
+function base(f){return f.split('/').pop().replace(/\.\w+$/,'').toLowerCase()}
+function nkey(n){return String(n).toUpperCase().replace(/\s/g,'').replace(/-0+(?=\d)/,'-')}
+function mismo(a,b){
+  if(nkey(a.num)!==nkey(b.num))return false;
+  var x=a.prov.doc,y=b.prov.doc;
+  return !x||!y||x===y||(b.raw||'').indexOf(x)>=0;
+}
+function unir(list,pdfs){
+  var rank={xml:0,json:1,pdf:2},out=[];
+  function ext(d){return d.file.split('.').pop().toLowerCase()}
+  list.sort(function(a,b){return rank[ext(a)]-rank[ext(b)]}).forEach(function(d){
+    var o=out.find(function(o){return mismo(o,d)||base(o.file)===base(d.file)});
+    if(!o){out.push(d);return}
+    if(d.pdf&&!o.pdf){o.pdf=d.pdf;o.raw=d.raw;o.file=d.file}
+  });
+  /* PDF sin texto legible con el mismo nombre que su XML: se adjunta igual */
+  pdfs.forEach(function(p){out.forEach(function(o){if(!o.pdf&&base(o.file)===base(p.file)){o.pdf=p.pdf;o.file=p.file}})});
+  return out;
 }
 /* ---------- Lectura de JSON ---------- */
 function pick(o){for(var i=1;i<arguments.length;i++){var v=o[arguments[i]];if(v!=null&&v!=='')return v}return''}
@@ -226,30 +253,32 @@ function parsePdfLines(L,name){
   var sub=findAmt(L,/sub\s*total|op\.?\s*gravada|valor de venta/i)||items.reduce(function(s,i){return s+i.total},0);
   var igv=findAmt(L,/\bI\.?G\.?V\.?\b/i);
   var tot=findAmt(L,/total/i,/sub\s*total/i)||sub+igv;
-  return{num:numero,fecha:fecha,mon:/US\$|USD|d[oó]lares/i.test(full)?'USD':'PEN',
+  var res={num:numero,fecha:fecha,mon:/US\$|USD|d[oó]lares/i.test(full)?'USD':'PEN',
     prov:{nombre:L[0]||'',doc:rucs[0]||'',dir:dirs.length>1?dirs[0]:''},
     cli:{nombre:cliName,doc:rucs[1]||(dni?dni[1]:''),dir:cliDir},
     items:items,pago:pago,sub:sub,igv:igv,total:tot,file:name,raw:full};
+  return /nota de cr[eé]dito/i.test(L.slice(0,8).join(' '))?negar(res):res;
 }
 
 /* ---------- Carga del ZIP ---------- */
 async function loadZip(buf,zname){
   $('msg').textContent='Leyendo tu archivo… ⏳';
   try{
-    var z=await JSZip.loadAsync(buf),out=[],skipped=0;
+    var z=await JSZip.loadAsync(buf),out=[],pdfs=[],skipped=0;
     var names=Object.keys(z.files).filter(function(n){return !z.files[n].dir&&!/__MACOSX/.test(n)});
     for(var i=0;i<names.length;i++){
       var n=names[i],ext=n.split('.').pop().toLowerCase(),d=null;
       if(ext==='pdf'){
         $('msg').textContent='Leyendo PDF '+(i+1)+' de '+names.length+'… ⏳';
-        try{var ab=await z.files[n].async('arraybuffer');var L=await pdfLines(ab.slice(0));d=L.length?parsePdfLines(L,n):null;if(d)d.pdf=ab}catch(err){d=null;window.lastErr=(err&&err.message)||String(err)}
+        try{var ab=await z.files[n].async('arraybuffer');pdfs.push({file:n,pdf:ab});var L=await pdfLines(ab.slice(0));d=L.length?parsePdfLines(L,n):null;if(d)d.pdf=ab}catch(err){d=null;window.lastErr=(err&&err.message)||String(err)}
       }
       else if(ext==='xml')d=parseXml(await z.files[n].async('string'),n);
       else if(ext==='json')d=parseJson(await z.files[n].async('string'),n);
       if(d&&d.items)out.push(d);else skipped++;
     }
-    if(out.length)await addZip(zname||'archivo.zip',out);
-    $('msg').textContent=out.length?'¡Listo! Se cargaron '+out.length+' facturas'+(DB?' (guardadas en la base de datos 💾)':'')+(skipped?' ('+skipped+' archivos omitidos)':'')+' 🎉':'No encontré facturas legibles dentro del ZIP. Si los PDF son imágenes escaneadas, necesitarían OCR.'+(window.lastErr?' Detalle técnico: '+window.lastErr:'')+'';
+    var leidos=out.length;out=unir(out,pdfs);var unidos=leidos-out.length;
+    if(out.length&&await addZip(zname||'archivo.zip',out)===false)return; /* deja visible el error */
+    $('msg').textContent=out.length?'¡Listo! Se cargaron '+out.length+' comprobantes'+(unidos?' (se unieron '+unidos+' archivos repetidos)':'')+(DB?' (guardadas en la base de datos 💾)':'')+(skipped?' ('+skipped+' archivos omitidos)':'')+' 🎉':'No encontré facturas legibles dentro del ZIP. Si los PDF son imágenes escaneadas, necesitarían OCR.'+(window.lastErr?' Detalle técnico: '+window.lastErr:'')+'';
   }catch(e){$('msg').textContent='No pude abrir ese archivo. ¿Es un ZIP válido?'}
 }
 function setDocs(a){
@@ -276,7 +305,7 @@ function fillDates(){
   ['fy','fm'].forEach(function(id){$(id).onchange=onFilter});
 }
 var SUPABASE_URL='https://cfduyrhucmzjnjmjmwdv.supabase.co';
-var SUPABASE_ANON_KEY='sb_publishable_NVZieW7bmql7YT8x0mP1uA_l3MiSBgo';
+var SUPABASE_ANON_KEY='TU_ANON_KEY';
 var BUCKET='facturas-pdf';
 var DB=null,UID='',INV={},CH=null,TM=null;
 function configured(){return SUPABASE_URL.indexOf('TU-PROYECTO')<0&&SUPABASE_ANON_KEY.indexOf('TU_ANON')<0}
@@ -318,9 +347,9 @@ async function saveZip(name,out){
     for(var k in INV){if(INV[k].zipId===zid&&!keep[k])stale.push(k)}
     if(stale.length&&confirm('Este ZIP ya existía y ahora trae '+stale.length+' factura(s) menos. ¿Quitarlas de la base de datos?')){r=await DB.from('invoices').delete().in('id',stale);if(r.error)throw r.error}
     $('drop').classList.add('hide');
-    if(noPdf)$('msg').textContent='Se guardaron los datos, pero '+noPdf+' PDF no se pudieron subir.';
-    loadAll();
-  }catch(err){$('msg').textContent='No se pudo guardar en la base de datos ('+((err&&(err.message||err.code))||'error')+').'}
+    await loadAll();
+    if(noPdf){$('msg').textContent='Se guardaron los datos, pero '+noPdf+' PDF no se pudieron subir.';return false}
+  }catch(err){$('msg').textContent='No se pudo guardar en la base de datos ('+((err&&(err.message||err.code))||'error')+').';return false}
 }
 function rebuild(zd,inv){
   INV={};inv.forEach(function(i){INV[i.id]=i;i.key=i.id});
@@ -413,7 +442,7 @@ function show(i){
   sel=i;var d=docs[i];renderList();
   var rows=d.items.map(function(l,k){return'<tr><td>'+(k+1)+'</td><td>'+esc(l.desc)+'</td><td class="n">'+(l.na?'—':l.cant+' '+esc(l.unid))+'</td><td class="n">'+(l.na?'—':money(l.precio,d.mon))+'</td><td class="n">'+(l.na?'—':money(l.total,d.mon))+'</td></tr>'}).join('');
   function pbox(t,p){return'<div class="box"><h4>'+t+'</h4><p><b>'+esc(p.nombre||'—')+'</b></p><p>Documento: '+esc(p.doc||'—')+'</p><p>'+esc(p.dir||'')+'</p></div>'}
-  $('detail').innerHTML='<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center"><div><h2 style="margin:0">Factura '+esc(d.num)+'</h2><small style="color:var(--mut)">Emitida el '+esc(d.fecha||'—')+'</small></div><span class="pill">💳 '+esc(d.pago)+'</span></div>'+((d.pdf||d.pdfId)?'<div style="margin-top:12px"><button type="button" id="dlpdf">⬇️ Descargar PDF original</button> <small id="dlmsg" style="color:var(--mut)">'+esc(d.file.split('/').pop())+'</small></div>':'')+
+  $('detail').innerHTML='<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center"><div><h2 style="margin:0">'+(d.total<0?'Nota de crédito ':'Factura ')+esc(d.num)+'</h2><small style="color:var(--mut)">Emitida el '+esc(d.fecha||'—')+'</small></div><span class="pill">💳 '+esc(d.pago)+'</span></div>'+((d.pdf||d.pdfId)?'<div style="margin-top:12px"><button type="button" id="dlpdf">⬇️ Descargar PDF original</button> <small id="dlmsg" style="color:var(--mut)">'+esc(d.file.split('/').pop())+'</small></div>':'')+
   '<div class="two">'+pbox('👤 Cliente',d.cli)+pbox('🏪 Proveedor',d.prov)+'</div>'+
   '<div class="tw"><table><thead><tr><th>#</th><th>Producto</th><th class="n">Cantidad</th><th class="n">P. unitario</th><th class="n">Importe</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">No pude reconocer los productos de este PDF. Revisa el texto original más abajo.</td></tr>')+'</tbody></table></div>'+
   '<div class="tot"><div><span>Subtotal</span><span>'+money(d.sub,d.mon)+'</span></div><div><span>IGV / Impuestos</span><span>'+money(d.igv,d.mon)+'</span></div><div class="g"><span>Total</span><span>'+money(d.total,d.mon)+'</span></div></div>'+
