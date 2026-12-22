@@ -5,7 +5,7 @@
 <title>Mis facturas de compra</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.58.0/dist/umd/supabase.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
 :root{--bg:#fdf6ee;--card:#fff;--ink:#3b3350;--mut:#8a819c;--pri:#7c5cff;--pri2:#efeaff;--ok:#2fb67c;--line:#eee6f6;--sh:0 6px 20px rgba(124,92,255,.10);
@@ -79,7 +79,7 @@ td{padding:9px 8px;border-bottom:1px solid var(--line)}td.n,th.n{text-align:righ
   <div id="periods"></div></aside><main id="modF" class="hide"><div class="card empty" id="welcome">Primero carga un ZIP en el módulo Archivos ZIP 📦</div><div id="app" class="hide"><div class="card scope" id="scopebar"></div>
     <div class="stats">
       <div class="card stat"><span>Facturas</span><b id="sCount">0</b></div>
-      <div class="card stat"><span>Total del mes</span><b id="sTotal">0</b></div>
+      <div class="card stat"><span>Total</span><b id="sTotal">0</b></div>
       <div class="card stat"><span>Proveedores</span><b id="sProv">0</b></div>
     </div>
     <div class="grid">
@@ -257,7 +257,7 @@ function setDocs(a){
   sel=-1;$('app').classList.toggle('hide',!docs.length);$('welcome').classList.toggle('hide',docs.length>0);
   var cur=docs[0]?docs[0].mon:'PEN';
   $('sCount').textContent=docs.length;
-  $('sTotal').textContent=money(docs.reduce(function(a,d){return a+d.total},0),cur);
+  var bt={};docs.forEach(function(d){bt[d.mon]=(bt[d.mon]||0)+d.total});$('sTotal').textContent=Object.keys(bt).map(function(m){return money(bt[m],m)}).join(' + ')||money(0,cur);
   var pv={};docs.forEach(function(d){pv[d.prov.nombre||d.prov.doc]=1});$('sProv').textContent=Object.keys(pv).length;
   $('detail').innerHTML='<div class="empty">👈 Elige una factura para ver su detalle</div>';
   fillDates();renderList();var f0=docs.findIndex(dateOk);if(f0>=0)show(f0);
@@ -275,7 +275,7 @@ function fillDates(){
   
   ['fy','fm'].forEach(function(id){$(id).onchange=onFilter});
 }
-var SUPABASE_URL='https://TU-PROYECTO.supabase.co';
+var SUPABASE_URL='https://cfduyrhucmzjnjmjmwdv.supabase.co';
 var SUPABASE_ANON_KEY='TU_ANON_KEY';
 var BUCKET='facturas-pdf';
 var DB=null,UID='',INV={},CH=null,TM=null;
@@ -286,20 +286,20 @@ function getPdf(d){
   if(d.pdf)return Promise.resolve(new Blob([d.pdf],{type:'application/pdf'}));
   return DB.storage.from(BUCKET).download(d.pdfId).then(function(r){if(r.error)throw r.error;return r.data});
 }
-async function fetchAll(t){
+async function fetchAll(t,cols){
   var out=[],from=0,n=1000;
-  while(true){var r=await DB.from(t).select('*').order('id').range(from,from+n-1);if(r.error)throw r.error;out=out.concat(r.data);if(r.data.length<n)break;from+=n}
+  while(true){var r=await DB.from(t).select(cols||'*').order('id').range(from,from+n-1);if(r.error)throw r.error;out=out.concat(r.data);if(r.data.length<n)break;from+=n}
   return out;
 }
 function irow(r){return{id:r.id,num:r.num,fecha:r.fecha,mon:r.mon,prov:r.prov||{},cli:r.cli||{},items:r.items||[],pago:r.pago,sub:+r.sub,igv:+r.igv,total:+r.total,file:r.file||'',raw:r.raw,zipId:r.zip_id,pdfId:r.pdf_path}}
 async function loadAll(){
-  try{var z=await fetchAll('zips'),i=await fetchAll('invoices');rebuild(z.map(function(x){return{id:x.id,name:x.name,period:x.period}}),i.map(irow))}
+  try{var z=await fetchAll('zips'),i=await fetchAll('invoices','id,zip_id,num,fecha,mon,prov,cli,items,pago,sub,igv,total,file,pdf_path');rebuild(z.map(function(x){return{id:x.id,name:x.name,period:x.period}}),i.map(irow))}
   catch(e){$('msg').textContent='Error de base de datos: '+(e.message||e)}
 }
 function soon(){clearTimeout(TM);TM=setTimeout(loadAll,600)}
 async function saveZip(name,out){
   var zid=safeId(name),period=periodOf(out),used={},ids=[],noPdf=0,i,r;
-  out.forEach(function(d){var id=safeId((d.prov.doc||'sin-ruc')+'_'+d.num);while(used[id])id+='_b';used[id]=1;ids.push(id)});
+  out.forEach(function(d){var id=safeId((d.prov.doc||('sin-ruc-'+zid))+'_'+d.num);while(used[id])id+='_b';used[id]=1;ids.push(id)});
   try{
     r=await DB.from('zips').upsert({id:zid,name:name,period:period,count:out.length,uploaded_by:UID});if(r.error)throw r.error;
     for(i=0;i<out.length;i+=4){
@@ -316,7 +316,7 @@ async function saveZip(name,out){
     }
     var keep={},stale=[];ids.forEach(function(x){keep[x]=1});
     for(var k in INV){if(INV[k].zipId===zid&&!keep[k])stale.push(k)}
-    if(stale.length){r=await DB.from('invoices').delete().in('id',stale);if(r.error)throw r.error}
+    if(stale.length&&confirm('Este ZIP ya existía y ahora trae '+stale.length+' factura(s) menos. ¿Quitarlas de la base de datos?')){r=await DB.from('invoices').delete().in('id',stale);if(r.error)throw r.error}
     $('drop').classList.add('hide');
     if(noPdf)$('msg').textContent='Se guardaron los datos, pero '+noPdf+' PDF no se pudieron subir.';
     loadAll();
@@ -394,20 +394,20 @@ function renderMenu(){
   var g={},h='';zips.forEach(function(z){(g[z.period]=g[z.period]||[]).push(z)});
   if(zips.length>1)h+='<div class="zi'+(scope==='all'?' on':'')+'" data-s="all"><span>🗂️ Todos los periodos</span></div>';
   Object.keys(g).sort().reverse().forEach(function(p){
-    h+='<div class="pg" data-s="p:'+p+'">📅 '+pLabel(p)+'</div>';
-    g[p].forEach(function(z){h+='<div class="zi'+(scope==='z:'+z.id?' on':'')+'" data-s="z:'+z.id+'"><span>📦 '+esc(z.name)+'</span><small>'+z.docs.length+' fact.</small></div>'});
+    h+='<div class="pg" data-s="p:'+esc(p)+'">📅 '+pLabel(p)+'</div>';
+    g[p].forEach(function(z){h+='<div class="zi'+(scope==='z:'+z.id?' on':'')+'" data-s="z:'+esc(z.id)+'"><span>📦 '+esc(z.name)+'</span><small>'+z.docs.length+' fact.</small></div>'});
   });
   $('periods').innerHTML=zips.length?'<h4 style="margin:14px 0 0;color:var(--mut)">ZIP leídos por periodo · toca uno para ver sus facturas</h4>'+h:'<p class="sub" style="font-size:.88rem">Aún no has cargado ningún ZIP.</p>';
 }
 function renderList(){
-  var q=$('q').value.toLowerCase(),h='',shown=0,sum=0;
+  var q=$('q').value.toLowerCase(),h='',shown=0,sm={};
   docs.forEach(function(d,i){
     var hay=(d.num+' '+d.cli.nombre+' '+d.prov.nombre+' '+d.items.map(function(x){return x.desc}).join(' ')).toLowerCase();
-    if(q&&hay.indexOf(q)<0)return;if(!dateOk(d))return;shown++;sum+=d.total;
+    if(q&&hay.indexOf(q)<0)return;if(!dateOk(d))return;shown++;sm[d.mon]=(sm[d.mon]||0)+d.total;
     h+='<div class="item'+(i===sel?' on':'')+'" data-i="'+i+'"><div><b>'+esc(d.num)+'</b><small>'+esc(d.fecha)+' · '+esc(d.prov.nombre||'Proveedor')+'</small></div><div class="t">'+money(d.total,d.mon)+'</div></div>';
   });
   $('list').innerHTML=h||'<div class="empty">Sin resultados 🔎</div>';
-  $('fsum').textContent=shown+' factura(s) · '+money(sum,docs[0]?docs[0].mon:'PEN');
+  $('fsum').textContent=shown+' factura(s) · '+(Object.keys(sm).map(function(m){return money(sm[m],m)}).join(' + ')||money(0,'PEN'));
 }
 function show(i){
   sel=i;var d=docs[i];renderList();
@@ -418,6 +418,7 @@ function show(i){
   '<div class="tw"><table><thead><tr><th>#</th><th>Producto</th><th class="n">Cantidad</th><th class="n">P. unitario</th><th class="n">Importe</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">No pude reconocer los productos de este PDF. Revisa el texto original más abajo.</td></tr>')+'</tbody></table></div>'+
   '<div class="tot"><div><span>Subtotal</span><span>'+money(d.sub,d.mon)+'</span></div><div><span>IGV / Impuestos</span><span>'+money(d.igv,d.mon)+'</span></div><div class="g"><span>Total</span><span>'+money(d.total,d.mon)+'</span></div></div>'+
   (d.raw?'<details'+(d.items.length?'':' open')+' style="margin-top:16px"><summary style="cursor:pointer;color:var(--pri);font-weight:700">Ver texto original del PDF</summary><pre style="white-space:pre-wrap;background:var(--bg);padding:12px;border-radius:12px;font-size:.8rem;overflow-x:auto">'+esc(d.raw)+'</pre></details>':'');
+  if(DB&&d.raw===undefined&&d.zipId){d.raw=null;DB.from('invoices').select('raw').eq('id',d.id).single().then(function(r){d.raw=(r.data&&r.data.raw)||'';if(docs[sel]===d)show(sel)})}
 }
 
 /* ---------- Eventos ---------- */
